@@ -27,6 +27,24 @@ def test_temporary_nz_matmul_operators_are_cpp_only():
     assert module._generates_public_api("matmul")
 
 
+def test_ninetoothed_allowlist_keeps_native_providers_and_selected_aot_headers():
+    module = _load_generator_module()
+    all_ops = module._get_all_ops(["metax"], with_ninetoothed=True)
+    filtered = module._get_all_ops(
+        ["metax"], with_ninetoothed=True, ninetoothed_ops=["rms_norm"]
+    )
+
+    def backends(operators, name):
+        return {provider.backend for provider in operators.get(name, ())}
+
+    assert backends(all_ops, "rms_norm") == {"native", "ninetoothed"}
+    assert backends(filtered, "rms_norm") == {"native", "ninetoothed"}
+    assert backends(all_ops, "fused_add_rms_norm") == {"native", "ninetoothed"}
+    assert backends(filtered, "fused_add_rms_norm") == {"native"}
+    assert "ninetoothed" in backends(all_ops, "fused_qk_rms_norm")
+    assert "ninetoothed" not in backends(filtered, "fused_qk_rms_norm")
+
+
 def test_generated_dispatch_keeps_scalar_and_optional_tensor_overloads_distinct(
     monkeypatch, tmp_path
 ):

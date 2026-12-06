@@ -40,7 +40,7 @@ def premake(dtype=None):
     def rms(input, weight, eps, num_normalized_elements):
         input_fp32 = ntl.cast(input, ntl.float32)
         scale = ntl.rsqrt(
-            ntl.sum(input_fp32 * input_fp32) / num_normalized_elements + eps
+            ntl.sum(input_fp32 * input_fp32) / num_normalized_elements + ntl.cast(eps, ntl.float32)
         )
         return input_fp32 * weight * scale
 

@@ -1,9 +1,10 @@
 #ifndef INFINI_OPS_NINETOOTHED_FUSED_QK_RMS_NORM_H_
 #define INFINI_OPS_NINETOOTHED_FUSED_QK_RMS_NORM_H_
 
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "base/fused_qk_rms_norm.h"
@@ -12,17 +13,18 @@
 
 namespace infini::ops {
 
-template <>
-class Operator<FusedQkRmsNorm, Device::Type::kNvidia, 9>
-    : public FusedQkRmsNorm {
+namespace detail {
+
+class NineToothedFusedQkRmsNormBase : public FusedQkRmsNorm {
  public:
   using FusedQkRmsNorm::FusedQkRmsNorm;
   using FusedQkRmsNorm::operator();
 
-  static bool supports(Tensor q, Tensor kv, float, Tensor q_weight,
-                       Tensor kv_weight, Tensor q_output, Tensor kv_output) {
+  static bool supports(Tensor q, Tensor kv, Tensor q_weight, Tensor kv_weight,
+                       float, Tensor q_output, Tensor kv_output) {
     return q.ndim() == 3 && kv.ndim() == 3 && q.size(1) == 16 &&
-           kv.size(1) == 8 && q.size(2) == 128 && kv.size(2) == 128 &&
+           kv.size(1) == 8 && q.size(0) == kv.size(0) && q.size(2) == 128 &&
+           kv.size(2) == 128 &&
            q.stride(1) == 128 && kv.stride(1) == 128 && q.stride(2) == 1 &&
            kv.stride(2) == 1 && q_weight.ndim() == 1 &&
            q_weight.size(0) == 128 && q_weight.stride(0) == 1 &&
@@ -30,13 +32,18 @@ class Operator<FusedQkRmsNorm, Device::Type::kNvidia, 9>
            kv_weight.stride(0) == 1 && q_output.shape() == q.shape() &&
            q_output.IsContiguous() && kv_output.shape() == kv.shape() &&
            kv_output.IsContiguous() && q.dtype() == DataType::kBFloat16 &&
+           kv.dtype() == q.dtype() &&
            q_weight.dtype() == q.dtype() && kv_weight.dtype() == q.dtype() &&
-           q_output.dtype() == q.dtype() && kv_output.dtype() == q.dtype();
+           q_output.dtype() == q.dtype() && kv_output.dtype() == q.dtype() &&
+           kv.device() == q.device() && q_weight.device() == q.device() &&
+           kv_weight.device() == q.device() && q_output.device() == q.device() &&
+           kv_output.device() == q.device();
   }
 
   void operator()(Tensor q, Tensor kv, Tensor q_weight, Tensor kv_weight,
                   float eps, Tensor q_output, Tensor kv_output) const override {
     const auto tokens = static_cast<std::uint64_t>(q.size(0));
+    if (tokens == 0) return;
     const auto block_width = static_cast<std::int64_t>(kv.size(1) * kv.size(2));
     const auto element_size = q.element_size();
 
@@ -96,8 +103,28 @@ class Operator<FusedQkRmsNorm, Device::Type::kNvidia, 9>
         static_cast<NineToothedStream>(stream_), q0_input, q1_input, kv_input,
         q0_weight, q1_weight, kv_weight_tensor, eps_tensor, q0_output,
         q1_output, kv_output_tensor, width_tensor, 9);
-    assert(result == 0 && "NineToothed `FusedQkRmsNorm` launch failed");
+    if (result != 0)
+      throw std::runtime_error("NineToothed FusedQkRmsNorm launch failed: " +
+                               std::to_string(result));
   }
+};
+
+}  // namespace detail
+
+template <>
+class Operator<FusedQkRmsNorm, Device::Type::kNvidia, 9>
+    : public detail::NineToothedFusedQkRmsNormBase {
+ public:
+  using detail::NineToothedFusedQkRmsNormBase::NineToothedFusedQkRmsNormBase;
+  using detail::NineToothedFusedQkRmsNormBase::operator();
+};
+
+template <>
+class Operator<FusedQkRmsNorm, Device::Type::kMetax, 9>
+    : public detail::NineToothedFusedQkRmsNormBase {
+ public:
+  using detail::NineToothedFusedQkRmsNormBase::NineToothedFusedQkRmsNormBase;
+  using detail::NineToothedFusedQkRmsNormBase::operator();
 };
 
 }  // namespace infini::ops

@@ -1,8 +1,10 @@
 #ifndef INFINI_OPS_NINETOOTHED_FUSED_QK_NORM_H_
 #define INFINI_OPS_NINETOOTHED_FUSED_QK_NORM_H_
 
-#include <cassert>
 #include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "base/fused_qk_norm.h"
@@ -12,6 +14,7 @@
 #include "ninetoothed/tensor.h"
 
 namespace infini::ops {
+namespace detail {
 
 static __global__ void PackFusedQkWeights(std::uint16_t* packed_weight,
                                           const std::uint16_t* query_weight,
@@ -32,47 +35,52 @@ static __global__ void PackFusedQkWeights(std::uint16_t* packed_weight,
       head < num_heads_q ? query_weight[dimension] : key_weight[dimension];
 }
 
-template <>
-class Operator<FusedQkNorm, Device::Type::kNvidia, 9> : public FusedQkNorm {
+class NineToothedFusedQkNormBase : public FusedQkNorm {
  public:
   using FusedQkNorm::FusedQkNorm;
   using FusedQkNorm::operator();
 
-  Operator(Tensor qkv, int64_t num_heads_q, int64_t num_heads_k,
-           int64_t num_heads_v, int64_t head_dim, float eps, Tensor q_weight,
-           Tensor k_weight)
+  NineToothedFusedQkNormBase(Tensor qkv, int64_t num_heads_q,
+                            int64_t num_heads_k, int64_t num_heads_v,
+                            int64_t head_dim, float eps, Tensor q_weight,
+                            Tensor k_weight)
       : FusedQkNorm(qkv, num_heads_q, num_heads_k, num_heads_v, head_dim, eps,
                     q_weight, k_weight),
-        device_index_{qkv.device().index()} {
-    const auto device_result = cudaSetDevice(device_index_);
-    const auto packed_weight_bytes =
-        static_cast<std::size_t>(num_heads_q + num_heads_k) *
-        static_cast<std::size_t>(head_dim) * sizeof(std::uint16_t);
-    assert(device_result == cudaSuccess &&
-           "NineToothed `FusedQkNorm` device selection failed");
-    const auto allocation_result =
-        cudaMalloc(&default_packed_weight_, packed_weight_bytes);
-    assert(allocation_result == cudaSuccess &&
-           "NineToothed `FusedQkNorm` weight allocation failed");
+        device_index_{qkv.device().index()} {}
+
+  ~NineToothedFusedQkNormBase() override {
+    if (packed_weights_.empty() || cudaSetDevice(device_index_) != cudaSuccess)
+      return;
+    for (const auto& entry : packed_weights_) cudaFree(entry.second);
   }
 
-  ~Operator() override {
-    const auto device_result = cudaSetDevice(device_index_);
-    assert(device_result == cudaSuccess &&
-           "NineToothed `FusedQkNorm` device selection failed");
-    cudaFree(default_packed_weight_);
-  }
-
-  static bool supports(Tensor qkv, int64_t, int64_t, int64_t, int64_t head_dim,
-                       float, Tensor q_weight, Tensor k_weight) {
-    return qkv.ndim() == 2 && qkv.IsContiguous() && head_dim == 128 &&
-           qkv.dtype() == DataType::kBFloat16 &&
-           q_weight.dtype() == qkv.dtype() && k_weight.dtype() == qkv.dtype();
+  static bool supports(Tensor qkv, int64_t num_heads_q, int64_t num_heads_k,
+                       int64_t num_heads_v, int64_t head_dim, float,
+                       Tensor q_weight, Tensor k_weight) {
+    if (qkv.ndim() != 2 || !qkv.IsContiguous() || head_dim != 128 ||
+        qkv.size(1) % head_dim != 0 || num_heads_q <= 0 || num_heads_k <= 0 ||
+        num_heads_v < 0)
+      return false;
+    const auto q_heads = static_cast<std::uint64_t>(num_heads_q);
+    const auto k_heads = static_cast<std::uint64_t>(num_heads_k);
+    const auto v_heads = static_cast<std::uint64_t>(num_heads_v);
+    const auto packed_heads = qkv.size(1) / head_dim;
+    if (q_heads > packed_heads || k_heads > packed_heads - q_heads ||
+        v_heads != packed_heads - q_heads - k_heads)
+      return false;
+    return qkv.dtype() == DataType::kBFloat16 && q_weight.ndim() == 1 &&
+           q_weight.size(0) == head_dim && q_weight.stride(0) == 1 &&
+           k_weight.ndim() == 1 && k_weight.size(0) == head_dim &&
+           k_weight.stride(0) == 1 && q_weight.dtype() == qkv.dtype() &&
+           k_weight.dtype() == qkv.dtype() && q_weight.device() == qkv.device() &&
+           k_weight.device() == qkv.device();
   }
 
   void operator()(Tensor qkv, int64_t num_heads_q, int64_t num_heads_k,
                   int64_t num_heads_v, int64_t head_dim, float eps,
                   Tensor q_weight, Tensor k_weight) const override {
+    if (qkv.size(0) == 0) return;
+
     const auto qk_heads = static_cast<std::uint64_t>(num_heads_q + num_heads_k);
     const auto total_heads =
         static_cast<std::uint64_t>(num_heads_q + num_heads_k + num_heads_v);
@@ -92,10 +100,10 @@ class Operator<FusedQkNorm, Device::Type::kNvidia, 9> : public FusedQkNorm {
     double eps_value = static_cast<double>(eps);
     std::int64_t width_value = static_cast<std::int64_t>(head_dim);
 
-    void* packed_weight = default_packed_weight_;
-
     const auto packed_weight_elements =
-        static_cast<std::size_t>((num_heads_q + num_heads_k) * head_dim);
+        static_cast<std::size_t>(qk_heads * head_dim);
+    void* packed_weight =
+        PackedWeightForStream(packed_weight_elements * sizeof(std::uint16_t));
     const auto block_size = 128;
     const auto block_count =
         (packed_weight_elements + block_size - 1) / block_size;
@@ -105,8 +113,7 @@ class Operator<FusedQkNorm, Device::Type::kNvidia, 9> : public FusedQkNorm {
         static_cast<const std::uint16_t*>(q_weight.data()),
         static_cast<const std::uint16_t*>(k_weight.data()), num_heads_q,
         num_heads_k, head_dim);
-    assert(cudaGetLastError() == cudaSuccess &&
-           "NineToothed `FusedQkNorm` weight packing launch failed");
+    CheckRuntime(cudaGetLastError(), "weight packing launch");
 
     ninetoothed::Tensor qkv_input(const_cast<void*>(qkv.data()),
                                   qkv_sizes.data(), qkv_strides.data());
@@ -120,13 +127,56 @@ class Operator<FusedQkNorm, Device::Type::kNvidia, 9> : public FusedQkNorm {
     const auto result = launch_infini_ops_ninetoothed_fused_qk_norm(
         static_cast<NineToothedStream>(stream_), qkv_input, weight_tensor,
         eps_tensor, qkv_output, width_tensor);
-    assert(result == 0 && "NineToothed `FusedQkNorm` launch failed");
+    if (result != 0)
+      throw std::runtime_error("NineToothed FusedQkNorm launch failed: " +
+                               std::to_string(result));
   }
 
  private:
-  void* default_packed_weight_{nullptr};
+  static void CheckRuntime(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess)
+      throw std::runtime_error(std::string("NineToothed FusedQkNorm ") +
+                               operation + " failed: " +
+                               std::to_string(static_cast<int>(status)));
+  }
 
-  int device_index_{-1};
+  void* PackedWeightForStream(std::size_t bytes) const {
+    auto entry = packed_weights_.find(stream_);
+    if (entry != packed_weights_.end()) return entry->second;
+
+    // A cached operator can enqueue work on different streams from the
+    // same host thread. The asynchronous packing writes must stay separate.
+    CheckRuntime(cudaSetDevice(device_index_), "device selection");
+    auto inserted = packed_weights_.try_emplace(stream_, nullptr).first;
+    const auto status = cudaMalloc(&inserted->second, bytes);
+    if (status != cudaSuccess) {
+      packed_weights_.erase(inserted);
+      CheckRuntime(status, "weight allocation");
+    }
+    return inserted->second;
+  }
+
+  mutable std::unordered_map<void*, void*> packed_weights_;
+
+  int device_index_;
+};
+
+}  // namespace detail
+
+template <>
+class Operator<FusedQkNorm, Device::Type::kNvidia, 9>
+    : public detail::NineToothedFusedQkNormBase {
+ public:
+  using detail::NineToothedFusedQkNormBase::NineToothedFusedQkNormBase;
+  using detail::NineToothedFusedQkNormBase::operator();
+};
+
+template <>
+class Operator<FusedQkNorm, Device::Type::kMetax, 9>
+    : public detail::NineToothedFusedQkNormBase {
+ public:
+  using detail::NineToothedFusedQkNormBase::NineToothedFusedQkNormBase;
+  using detail::NineToothedFusedQkNormBase::operator();
 };
 
 }  // namespace infini::ops

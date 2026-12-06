@@ -202,3 +202,44 @@ def test_chunk_gated_delta_rule_state_pool(dtype, gate_dtype, rtol, atol, device
     # Untouched slots 1 and 3 keep their original values.
     torch.testing.assert_close(state_pool[1], before[1])
     torch.testing.assert_close(state_pool[3], before[3])
+
+
+def test_chunk_gated_delta_rule_packed_mixed_precision(device):
+    # Qwen packs Q/K/V together and keeps its gates in FP32.
+    lengths = (4, 5)
+    key_heads, value_heads, head_dim = 2, 6, 128
+    q, k, v, g, beta, initial = _make_inputs(
+        1, sum(lengths), key_heads, value_heads, head_dim, head_dim,
+        torch.bfloat16, torch.float32, device,
+    )
+    packed = torch.cat((q, k, v), dim=2)
+    q, k, v = packed.split((key_heads, key_heads, value_heads), dim=2)
+    state_pool = initial.repeat(4, 1, 1, 1)
+    state_pool[3].zero_()
+    before = state_pool.clone()
+    offsets = torch.tensor((0, lengths[0], sum(lengths)), device=device)
+    source_slots = torch.tensor((1, 3), dtype=torch.int32, device=device)
+    dest_slots = torch.tensor((1, 2), dtype=torch.int32, device=device)
+    out = torch.empty_like(v, memory_format=torch.contiguous_format)
+
+    infini.ops.chunk_gated_delta_rule(
+        q, k, v, g, beta, state_pool,
+        cu_seqlens=offsets,
+        initial_state_indices=source_slots,
+        final_state_indices=dest_slots,
+        out=out,
+        use_qk_l2norm=True,
+        chunk_size=64,
+        stream=get_stream(device),
+    )
+
+    for start, end, source, dest in ((0, lengths[0], 1, 1), (lengths[0], sum(lengths), 3, 2)):
+        seq = slice(start, end)
+        expected, expected_state = _reference(
+            q[:, seq], k[:, seq], v[:, seq], g[:, seq], beta[:, seq],
+            before[source : source + 1], True,
+        )
+        torch.testing.assert_close(out[:, seq], expected.bfloat16(), rtol=8e-3, atol=5e-4)
+        torch.testing.assert_close(state_pool[dest], expected_state[0].bfloat16(), rtol=8e-3, atol=5e-4)
+    torch.testing.assert_close(state_pool[0], before[0], rtol=0, atol=0)
+    torch.testing.assert_close(state_pool[3], before[3], rtol=0, atol=0)

@@ -21,4 +21,4 @@ for arg in "$@"; do
     esac
 done
 
-exec ${MACA_PATH}/mxgpu_llvm/bin/mxcc "${ARGS[@]}"
+exec ${MACA_PATH}/mxgpu_llvm/bin/mxcc -I/opt/maca/tools/cu-bridge/include "${ARGS[@]}"

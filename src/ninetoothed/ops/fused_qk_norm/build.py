@@ -31,7 +31,7 @@ def premake():
     ):
         input_f32 = ntl.cast(qkv, ntl.float32)
         scale = ntl.rsqrt(
-            ntl.sum(input_f32 * input_f32) / num_normalized_elements + eps
+            ntl.sum(input_f32 * input_f32) / num_normalized_elements + ntl.cast(eps, ntl.float32)
         )
         weight = ntl.cast(weight, ntl.float32)
         output = input_f32 * weight * scale

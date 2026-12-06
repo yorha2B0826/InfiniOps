@@ -213,6 +213,9 @@ if(WITH_NINETOOTHED)
     set(_ninetoothed_generator_args
         "${PROJECT_SOURCE_DIR}/scripts/generate_ninetoothed_ops.py"
         --output-dir "${_ninetoothed_output_dir}")
+    if(INFINI_OPS_NINETOOTHED_OPS)
+        list(APPEND _ninetoothed_generator_args --ops ${INFINI_OPS_NINETOOTHED_OPS})
+    endif()
 
     execute_process(
         COMMAND "${_ninetoothed_python}" ${_ninetoothed_generator_args}
@@ -225,9 +228,43 @@ if(WITH_NINETOOTHED)
     endif()
 
     include("${_ninetoothed_output_dir}/manifest.cmake")
+    target_compile_definitions(infiniops PUBLIC WITH_NINETOOTHED=1)
     target_include_directories(infiniops PRIVATE
         ${INFINI_OPS_NINETOOTHED_INCLUDE_DIRS})
-    target_sources(infiniops PRIVATE ${INFINI_OPS_NINETOOTHED_SOURCES})
+    if(WITH_METAX)
+        find_program(_NINETOOTHED_HOST_CXX NAMES g++ c++ REQUIRED)
+        set(_ninetoothed_obj_dir "${CMAKE_CURRENT_BINARY_DIR}/ninetoothed_objs")
+        file(MAKE_DIRECTORY "${_ninetoothed_obj_dir}")
+        set(_ninetoothed_inc_flags
+            "-I${MACA_PATH}/tools/cu-bridge/include"
+            "-I${MACA_PATH}/include"
+            "-I${MACA_PATH}/include/mcr"
+            "-I${MACA_PATH}/include/common")
+        foreach(_dir IN LISTS INFINI_OPS_NINETOOTHED_INCLUDE_DIRS)
+            list(APPEND _ninetoothed_inc_flags "-I${_dir}")
+        endforeach()
+        set(NINETOOTHED_OBJECT_FILES)
+        set(_nt_idx 0)
+        foreach(_src IN LISTS INFINI_OPS_NINETOOTHED_SOURCES)
+            get_filename_component(_stem "${_src}" NAME_WE)
+            set(_obj "${_ninetoothed_obj_dir}/${_nt_idx}_${_stem}.o")
+            add_custom_command(
+                OUTPUT "${_obj}"
+                COMMAND ${_NINETOOTHED_HOST_CXX} -std=c++17 -fPIC -O3
+                    ${_ninetoothed_inc_flags}
+                    -c "${_src}" -o "${_obj}"
+                DEPENDS "${_src}"
+                COMMENT "Compiling NineToothed AOT source ${_stem}.cpp with host C++"
+                VERBATIM)
+            list(APPEND NINETOOTHED_OBJECT_FILES "${_obj}")
+            math(EXPR _nt_idx "${_nt_idx} + 1")
+        endforeach()
+        set_source_files_properties(${NINETOOTHED_OBJECT_FILES}
+            PROPERTIES EXTERNAL_OBJECT TRUE GENERATED TRUE)
+        target_sources(infiniops PRIVATE ${NINETOOTHED_OBJECT_FILES})
+    else()
+        target_sources(infiniops PRIVATE ${INFINI_OPS_NINETOOTHED_SOURCES})
+    endif()
 endif()
 
 if(WITH_TRITON OR GENERATE_PYTHON_BINDINGS)
@@ -355,15 +392,18 @@ if(WITH_METAX)
 
     set_source_files_properties(${METAX_SOURCES} PROPERTIES LANGUAGE CXX)
 
-    target_compile_definitions(infiniops PRIVATE WITH_METAX=1)
+    target_compile_definitions(infiniops PRIVATE WITH_METAX=1 USE_MACA=1)
     target_compile_options(infiniops PRIVATE "-x" "maca")
     target_sources(infiniops PRIVATE ${METAX_SOURCES})
 
     target_include_directories(infiniops PUBLIC "${MACA_PATH}/include")
+    find_library(MACA_CU_BRIDGE_RUNTIME_LIB NAMES runtime_cu HINTS "${MACA_PATH}/lib")
     target_link_libraries(infiniops PUBLIC 
         ${MACA_RUNTIME_LIB} 
         ${MACA_DNN_LIB} 
         ${MACA_BLAS_LIB}
+        ${MACA_CU_BRIDGE_RUNTIME_LIB}
+        ${MACA_PATH}/mxgpu_llvm/lib/libomp.so
     )
 
     list(APPEND DEVICE_LIST "metax")
@@ -842,6 +882,11 @@ if(WITH_LINKED)
 
     if(_infini_ops_linked_uses_torch AND NOT WITH_TORCH)
         infiniops_find_torch()
+    endif()
+    if(WITH_METAX AND (_infini_ops_linked_uses_torch OR WITH_TORCH))
+        # MetaX PyTorch 2.8 c10/util/Half.h guards Half(const __half&) under
+        # __CUDACC__ while Half-inl.h also enables it under __MACA_ARCH__.
+        target_compile_definitions(infiniops PRIVATE __CUDACC__)
     endif()
 
     list(REMOVE_DUPLICATES INFINI_OPS_LINKED_LIBRARIES)
@@ -1377,6 +1422,9 @@ if(GENERATE_OPERATOR_CALL_INSTANTIATIONS OR GENERATE_PYTHON_BINDINGS)
     endif()
     if(WITH_NINETOOTHED)
         list(APPEND GENERATOR_ARGS --with-ninetoothed)
+        if(INFINI_OPS_NINETOOTHED_OPS)
+            list(APPEND GENERATOR_ARGS --ninetoothed-ops ${INFINI_OPS_NINETOOTHED_OPS})
+        endif()
     endif()
 
     if(WITH_TRITON)

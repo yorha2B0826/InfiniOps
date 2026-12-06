@@ -43,6 +43,22 @@ template <typename Key>
 struct AutomaticDefault<Key, std::void_t<decltype(Key::kAutomaticDefault)>>
     : std::bool_constant<Key::kAutomaticDefault> {};
 
+// Opt-in trait allowing a verified NineToothed implementation (index 9) to be
+// tried first under DefaultConfig / automatic selection without changing public
+// operator interfaces. Falls back to native implementations if supports() fails.
+constexpr std::size_t kNineToothedImplementationIndex = 9;
+
+template <typename Key, Device::Type kDev, typename = void>
+struct PreferNineToothedDefault : std::false_type {};
+
+inline bool DisableNineToothedDefault() {
+  static const bool disabled = [] {
+    const char* value = std::getenv("INFINI_OPS_DISABLE_NINETOOTHED_DEFAULT");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+  }();
+  return disabled;
+}
+
 // Providers may reject unsupported metadata before construction or execution.
 // Legacy providers retain their existing domain; this is not capture
 // eligibility.
@@ -579,6 +595,24 @@ class Operator : public OperatorBase {
     if constexpr (detail::AutomaticDefault<Key>::value) {
       return Config::Automatic();
     }
+    if (!detail::DisableNineToothedDefault() &&
+        detail::ListContains(dev_type, ActiveDevices<Key>{})) {
+      bool prefer_nt = false;
+      DispatchFunc<ActiveDevices<Key>>(
+          dev_type,
+          [&](auto device_tag) {
+            constexpr Device::Type kDev = decltype(device_tag)::value;
+            if constexpr (detail::PreferNineToothedDefault<Key, kDev>::value) {
+              prefer_nt = detail::ListContains(
+                  detail::kNineToothedImplementationIndex,
+                  typename ActiveImplementations<Key, kDev>::type{});
+            }
+          },
+          "Operator::DefaultConfig");
+      if (prefer_nt) {
+        return Config::Automatic();
+      }
+    }
     Config config;
     config.set_implementation_index(default_index);
     return config;
@@ -757,7 +791,17 @@ class Operator : public OperatorBase {
           if (automatic) {
             // Selection has no kernel side effects. A constructor failure is
             // propagated, never treated as permission to try another provider.
-            for (const auto index : detail::ListToVector(Implementations{})) {
+            auto ordered = detail::ListToVector(Implementations{});
+            if constexpr (detail::PreferNineToothedDefault<Key, kDev>::value) {
+              if (!detail::DisableNineToothedDefault()) {
+                auto it = std::find(ordered.begin(), ordered.end(),
+                                    detail::kNineToothedImplementationIndex);
+                if (it != ordered.end()) {
+                  std::rotate(ordered.begin(), it, it + 1);
+                }
+              }
+            }
+            for (const auto index : ordered) {
               detail::DispatchImplementation(index, construct,
                                              "Operator::Make(automatic)",
                                              Implementations{});

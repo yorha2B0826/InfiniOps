@@ -1887,7 +1887,7 @@ _OPERATOR_DECL_RE = re.compile(
 )
 
 
-def _index_impl_headers(impl_roots, scan_dirs):
+def _index_impl_headers(impl_roots, scan_dirs, ninetoothed_ops=()):
     """Index implementation headers by base operator class name.
 
     The previous implementation scanned every implementation header once per
@@ -1896,11 +1896,18 @@ def _index_impl_headers(impl_roots, scan_dirs):
     once instead and keep the same insertion order as the old nested loops.
     """
     by_operator = {}
+    ninetoothed_root = _SRC_DIR / "ninetoothed" / "ops"
+    ninetoothed_ops = frozenset(ninetoothed_ops)
 
     for impl_root in impl_roots:
         for impl_path in impl_root.rglob("*.h"):
             if not _matches_scan_dir(impl_path, scan_dirs):
                 continue
+
+            if ninetoothed_ops and impl_path.is_relative_to(ninetoothed_root):
+                op = impl_path.relative_to(ninetoothed_root).parts[0]
+                if op not in ninetoothed_ops:
+                    continue
 
             text = impl_path.read_text()
 
@@ -2019,6 +2026,7 @@ def _get_all_ops(
     with_triton=False,
     with_native_flash=False,
     with_native_w4=False,
+    ninetoothed_ops=(),
 ):
     scan_dirs = set(devices)
 
@@ -2048,7 +2056,9 @@ def _get_all_ops(
     if with_torch and (_GENERATION_DIR / "torch").exists():
         impl_roots.append(_GENERATION_DIR)
 
-    impl_headers_by_operator = _index_impl_headers(impl_roots, scan_dirs)
+    impl_headers_by_operator = _index_impl_headers(
+        impl_roots, scan_dirs, ninetoothed_ops
+    )
     excluded_headers = set()
     if not with_native_flash:
         # The pinned FA2 and MLA providers under these two directories are
@@ -2269,6 +2279,12 @@ if __name__ == "__main__":
         help="Include NineToothed backend implementations.",
     )
     parser.add_argument(
+        "--ninetoothed-ops",
+        nargs="+",
+        default=(),
+        help="Only include providers for these generated NineToothed AOT operators.",
+    )
+    parser.add_argument(
         "--with-linked",
         action="store_true",
         help="Include linked third-party backend implementations.",
@@ -2321,6 +2337,7 @@ if __name__ == "__main__":
         with_triton=args.with_triton,
         with_native_flash=args.with_native_flash,
         with_native_w4=args.with_native_w4,
+        ninetoothed_ops=args.ninetoothed_ops,
     )
 
     if config_path is not None:

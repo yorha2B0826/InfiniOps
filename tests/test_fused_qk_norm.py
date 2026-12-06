@@ -134,3 +134,52 @@ def test_fused_qk_norm_native(padded_batch, device, implementation_index):
         rtol=2e-2,
         atol=1e-2,
     )
+
+
+def test_fused_qk_norm_interleaved_streams(device, implementation_index):
+    if device != "cuda" or implementation_index != 9:
+        pytest.skip("NineToothed packed QKV fast path")
+
+    rows, head_dim = 17, 128
+    query_heads, key_heads, value_heads = 16, 8, 8
+    counts = (query_heads * head_dim, key_heads * head_dim, value_heads * head_dim)
+    source = torch.randn((rows, sum(counts)), device=device, dtype=torch.bfloat16)
+    streams = [torch.cuda.Stream(device=device) for _ in range(2)]
+    weights = [
+        (
+            torch.randn(head_dim, device=device, dtype=source.dtype),
+            torch.randn(head_dim, device=device, dtype=source.dtype),
+        )
+        for _ in streams
+    ]
+    outputs = [[source.clone() for _ in streams] for _ in range(8)]
+
+    current = torch.cuda.current_stream(device)
+    for stream in streams:
+        stream.wait_stream(current)
+    for batch in outputs:
+        for stream, out, (q_weight, k_weight) in zip(streams, batch, weights, strict=True):
+            with torch.cuda.stream(stream):
+                infini.ops.fused_qk_norm(
+                    out, query_heads, key_heads, value_heads, head_dim, 1e-6,
+                    q_weight, k_weight,
+                    implementation_index=implementation_index,
+                    stream=get_stream(device),
+                )
+    for stream in streams:
+        current.wait_stream(stream)
+
+    q, k, v = source.split(counts, dim=-1)
+    q = q.reshape(rows, query_heads, head_dim).float()
+    k = k.reshape(rows, key_heads, head_dim).float()
+    q *= torch.rsqrt(q.square().mean(dim=-1, keepdim=True) + 1e-6)
+    k *= torch.rsqrt(k.square().mean(dim=-1, keepdim=True) + 1e-6)
+
+    for batch in outputs:
+        for out, (q_weight, k_weight) in zip(batch, weights, strict=True):
+            actual_q, actual_k, actual_v = out.split(counts, dim=-1)
+            expected_q = (q * q_weight.float()).reshape(rows, -1).to(source.dtype)
+            expected_k = (k * k_weight.float()).reshape(rows, -1).to(source.dtype)
+            torch.testing.assert_close(actual_q, expected_q, rtol=2e-2, atol=1e-2)
+            torch.testing.assert_close(actual_k, expected_k, rtol=2e-2, atol=1e-2)
+            torch.testing.assert_close(actual_v, v, rtol=0, atol=0)
